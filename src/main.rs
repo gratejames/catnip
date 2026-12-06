@@ -1,17 +1,14 @@
-use std::cmp::min;
-use zbus::{connection::Builder, interface, Result};
-use std::process::Command;
+use std::cmp::{PartialEq};
+use zbus::{interface, Result, OwnedFd, Connection};
 use std::sync::Arc;
-use std::sync::atomic::{Ordering};
-use std::time::{Duration, Instant};
-use atomic_time::AtomicInstant;
 use tokio::sync::Mutex;
+use tokio::select;
 use zbus::object_server::SignalEmitter;
+use tokio_util::sync::CancellationToken;
 
-// Resolution in seconds
-// This is the longest time the program will go before polling for dbus changes,
-// not the resolution of the timer itself. So it delays response to user input.
-const RESOLUTION: u64 = 10;
+use zbus_systemd::login1;
+use clap::{Parser, Subcommand};
+use zbus::fdo::RequestNameFlags;
 
 #[derive(Clone, Copy)]
 enum CatnipStates {
@@ -28,29 +25,99 @@ impl CatnipStates {
 
 struct CatnipService {
     state: Arc<Mutex<CatnipStates>>,
-    stop_time: Arc<atomic_time::AtomicInstant>,
+    lock_fd: Arc<Mutex<Option<OwnedFd>>>,
+    timer: Arc<Mutex<Option<CancellationToken>>>,
 }
 
-#[interface(name = "org.gratejames.catnip")]
+impl PartialEq for CatnipStates {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_int() == other.as_int()
+    }
+}
+async fn block() -> Option<OwnedFd>{
+    if let Ok(connection) = zbus::Connection::system().await
+        && let Ok(proxy) = login1::ManagerProxy::new(&connection).await
+    {
+            Some(proxy
+                .inhibit("idle:sleep:shutdown".to_string(), "Catnip".to_string(), "Keep Awake".to_string(), "block".to_string())
+                .await
+                .expect("Could not inhibit"))
+    } else {
+        None
+    }
+}
+
+// #[interface(name = "org.gratejames.catnip")]
+
+#[interface(
+    name = "org.gratejames.catnip",
+    proxy(
+        default_path = "/org/gratejames/catnip",
+        default_service = "org.gratejames.catnip",
+    ),
+)]
 impl CatnipService {
-    async fn start_timer(&mut self,
+    async fn start_timer(&self,
                          #[zbus(signal_emitter)]
                          emitter: SignalEmitter<'_>,
                          seconds: u32) {
-        let stop_time = Instant::now() + Duration::from_secs(seconds as u64);
-        self.stop_time.store(stop_time, Ordering::Relaxed);
+        let mut timer_lock = self.timer.lock().await;
+        let mut fd_lock = self.lock_fd.lock().await;
 
-
+        if let Some(timer) = timer_lock.take() {
+            timer.cancel();
+        }
+        let token = CancellationToken::new();
+        let cloned_token = token.clone();
+        *fd_lock = block().await;
         let mut state_lock = self.state.lock().await;
         *state_lock = CatnipStates::Timer;
         emitter.state_changed(CatnipStates::Timer.as_int()).await.expect("Could not send signal");
+
+        let sub_state = self.state.clone();
+        let sub_timer = self.timer.clone();
+        let sub_fd = self.lock_fd.clone();
+        let sub_emitter = emitter.to_owned();
+
+        tokio::spawn(async move {
+            // Wait for either cancellation or a very long time
+            select! {
+                _ = cloned_token.cancelled() => {}
+                _ = tokio::time::sleep(std::time::Duration::from_secs(seconds as u64)) => {
+                    let mut state = sub_state.lock().await;
+                    let mut timer_lock = sub_timer.lock().await;
+                    let mut fd_lock = sub_fd.lock().await;
+                    if let Some(timer) = timer_lock.take() {
+                        timer.cancel();
+                    }
+
+                    if let Some(fd) = fd_lock.take() {
+                        drop(fd);
+                    }
+
+                    *state = CatnipStates::Disabled;
+                    sub_emitter.state_changed(CatnipStates::Disabled.as_int()).await.expect("Could not send signal");
+                }
+            }
+        });
+
+        *timer_lock = Some(token);
     }
     async fn enable(&self,
                     #[zbus(signal_emitter)]
                     emitter: SignalEmitter<'_>
     ) {
         let mut state_lock = self.state.lock().await;
-        *state_lock = CatnipStates::Enabled;
+        let mut timer_lock = self.timer.lock().await;
+        let mut fd_lock = self.lock_fd.lock().await;
+        if *state_lock  == CatnipStates::Enabled {
+            return;
+        }
+        if let Some(timer) =timer_lock.take() {
+            timer.cancel();
+        }
+        *fd_lock = block().await;
+        *state_lock  = CatnipStates::Enabled;
         emitter.state_changed(CatnipStates::Enabled.as_int()).await.expect("Could not send signal");
     }
     async fn disable(&self,
@@ -58,74 +125,94 @@ impl CatnipService {
                      emitter: SignalEmitter<'_>
     ) {
         let mut state_lock = self.state.lock().await;
+        let mut timer_lock = self.timer.lock().await;
+        let mut fd_lock = self.lock_fd.lock().await;
+
+        if *state_lock == CatnipStates::Disabled {
+            return;
+        }
+        if let Some(timer) = timer_lock.take() {
+            timer.cancel();
+        }
+
+        if let Some(fd) = fd_lock.take() {
+            drop(fd);
+        }
+
         *state_lock = CatnipStates::Disabled;
         emitter.state_changed(CatnipStates::Disabled.as_int()).await.expect("Could not send signal");
     }
     async fn get_state(&self) -> u8 {
         self.state.lock().await.as_int()
     }
-    async fn get_time_remaining(&self) -> u64 {
-        (self.stop_time.load(Ordering::Relaxed) - Instant::now()).as_secs()
-    }
     #[zbus(signal)]
     async fn state_changed(emitter: &SignalEmitter<'_>, new_state: u8) -> Result<()>;
 }
 
-fn block(delay: u64) {
-    let _ = Command::new("systemd-inhibit")
-        .arg("--what=idle:sleep:shutdown")
-        .arg("--who=Catnip")
-        .arg("--why=\"Keep Awake\"")
-        .arg("--mode=block")
-        .arg("sleep")
-        .arg(delay.to_string())
-        .output()
-        .expect("Could not execute systemd-inhibit");
+#[derive(Parser)]
+#[command(version, about, long_about = None)]
+struct Args {
+    #[command(subcommand)]
+    command: Option<Commands>,
 }
+#[derive(Subcommand, PartialEq)]
+enum Commands {
+    /// [Default] Starts the program running in the background
+    Start {
+    },
+    /// Sends the enable signal
+    Enable {
+    },
+    /// Sends the disable signal
+    Disable {
+    },
+    /// Sends the timer start signal
+    Timer {
+        #[arg(short, long)]
+        length: u32,
+    },
+}
+
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let state = Arc::new(Mutex::new(CatnipStates::Disabled));
-    let stop_time = Arc::new(AtomicInstant::new(Instant::now()));
+    let args = Args::parse();
+    if let Some(arg) = args.command && (arg != Commands::Start{})
+        && let Ok(connection) = zbus::Connection::session().await
+        && let Ok(proxy) = CatnipServiceProxy::new(&connection).await
+    {
+        match arg {
+            Commands::Enable { } => {
+                proxy.enable().await?;
+            }
+            Commands::Disable { } => {
+                proxy.disable().await?;
+            }
+            Commands::Timer { length } => {
+                proxy.start_timer(length).await?;
+            }
+            // We break early if start is hit, ignore it here
+            _ => {}
+        }
+        return Ok(());
+    }
+
     let service = CatnipService {
-        state: Arc::clone(&state),
-        stop_time: Arc::clone(&stop_time),
+        state: Arc::new(Mutex::new(CatnipStates::Disabled)),
+        lock_fd: Arc::new(Mutex::new(None)),
+        timer: Arc::new(Mutex::new(None)),
     };
 
-    let connection = Builder::session()
-        .name("org.gratejames.catnip")
-        .serve_at("/org/gratejames/catnip", service)
-        .build()
+    let connection = Connection::session().await?;
+    connection
+        .object_server()
+        .at("/org/gratejames/catnip", service)
+        .await?;
+    connection
+        .request_name_with_flags("org.gratejames.catnip", RequestNameFlags::DO_NOT_QUEUE)
         .await?;
 
     loop {
-        let cur_state;
-        {
-            cur_state = *state.lock().await;
-            // println!("State: {}, Timer remaining: {}", cur_state.as_int(), (stop_time.load(Ordering::Relaxed) - Instant::now()).as_secs());
-        }
-        match cur_state {
-            CatnipStates::Disabled => {
-                tokio::time::sleep(Duration::from_secs(RESOLUTION)).await;
-            },
-            CatnipStates::Enabled => {
-                block(RESOLUTION);
-            },
-            CatnipStates::Timer => {
-                // The +1 is so that we don't continually run a timer of 0 seconds once we get close to the stop time
-                let delay = min((stop_time.load(Ordering::Relaxed) - Instant::now()).as_secs() + 1, RESOLUTION);
-                block(delay);
-                // If we've passed the stop time, disable
-                if Instant::now() > stop_time.load(Ordering::Relaxed) {
-                    *state.lock().await = CatnipStates::Disabled;
-                    connection
-                        .object_server()
-                        .interface("/org/gratejames/catnip")
-                        .await?
-                        .state_changed(CatnipStates::Disabled.as_int())
-                        .await?;
-                }
-            },
-        };
+        std::future::pending::<()>().await;
     }
 }

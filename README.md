@@ -8,11 +8,11 @@ Download and run `cargo install --path .`, then add `exec catnip` to your sway c
 
 ## Controls
 ```
-$ busctl --user call org.gratejames.catnip /org/gratejames/catnip org.gratejames.catnip StartTimer u 30
-$ busctl --user call org.gratejames.catnip /org/gratejames/catnip org.gratejames.catnip Enable
-$ busctl --user call org.gratejames.catnip /org/gratejames/catnip org.gratejames.catnip Disable
+$ catnip # Starts the program in the background
+$ catnip enable # send the enable signal
+$ catnip timer <length>
+See catnip -h for details
 ```
 
 # TODO
-Add commands to interface with the background program without using dbus (Or rather, that issue the dbus commands on your behalf)
-In case you're not plugging this into something else, or if that would be an easier way for you to connect it.
+Send as signal on 'minutes remaining' change - this is waiting for me to find a use for it.
