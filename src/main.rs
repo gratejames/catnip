@@ -1,15 +1,19 @@
+use std::cmp::min;
 use zbus::{connection::Builder, interface, Result};
 
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration};
+use std::sync::atomic::{Ordering};
+use std::time::{Duration, Instant};
+use atomic_time::AtomicInstant;
 use tokio::sync::Mutex;
 
 // Resolution in seconds
-// Accumulated error is expected to increase as this is decreases
-// But the program will take longer to respond to user input
-const RESOLUTION: u32 = 5;
+// This is the longest time the program will go before polling for dbus changes,
+// not the resolution of the timer itself
+// In theory, this could be huge, as long as it applies the change
+// before the device falls asleep.
+const RESOLUTION: u64 = 10;
 
 #[derive(Clone, Copy)]
 enum CatnipStates {
@@ -26,13 +30,16 @@ impl CatnipStates {
 
 struct CatnipService {
     state: Arc<Mutex<CatnipStates>>,
-    seconds_remaining: Arc<AtomicU32>,
+    stop_time: Arc<atomic_time::AtomicInstant>,
 }
 
 #[interface(name = "org.gratejames.catnip")]
 impl CatnipService {
     async fn start_timer(&mut self, seconds: u32) {
-        self.seconds_remaining.store(seconds, Ordering::Relaxed);
+        let stop_time = Instant::now() + Duration::from_secs(seconds as u64);
+        self.stop_time.store(stop_time, Ordering::Relaxed);
+
+
         let mut state_lock = self.state.lock().await;
         *state_lock = CatnipStates::Timer;
     }
@@ -49,19 +56,14 @@ impl CatnipService {
     }
 }
 
-fn block() {
-    // Errors accumulate over time. This function usually takes closer to 5.04s,
-    // so a 30 minute timer might end up being closer to 30m18s.
-    // This is accurate enough for me, so I'm not going to try to re-work this to be more accurate.
-    // to fix it, instead of storing `seconds remaining`, store the stop time when a timer is set.
-    // Then work through that chunk in `resolution` increments until stop time is reached
+fn block(delay: u64) {
     let _ = Command::new("systemd-inhibit")
         .arg("--what=idle:sleep:shutdown")
         .arg("--who=Catnip")
         .arg("--why=\"Keep Awake\"")
         .arg("--mode=block")
         .arg("sleep")
-        .arg(RESOLUTION.to_string())
+        .arg(delay.to_string())
         .output()
         .expect("Could not execute systemd-inhibit");
 }
@@ -69,10 +71,10 @@ fn block() {
 #[tokio::main]
 async fn main() -> Result<()> {
     let state = Arc::new(Mutex::new(CatnipStates::Disabled));
-    let timer = Arc::new(AtomicU32::new(0));
+    let stop_time = Arc::new(AtomicInstant::new(Instant::now()));
     let service = CatnipService {
         state: Arc::clone(&state),
-        seconds_remaining: Arc::clone(&timer),
+        stop_time: Arc::clone(&stop_time),
     };
 
     let _connection = Builder::session()
@@ -85,21 +87,21 @@ async fn main() -> Result<()> {
         let cur_state;
         {
             cur_state = *state.lock().await;
+            // println!("State: {}, Timer remaining: {}", cur_state.as_int(), (stop_time.load(Ordering::Relaxed) - Instant::now()).as_secs());
         }
         match cur_state {
             CatnipStates::Disabled => {
-                tokio::time::sleep(Duration::from_millis(5000)).await;
+                tokio::time::sleep(Duration::from_secs(RESOLUTION)).await;
             },
             CatnipStates::Enabled => {
-                block();
+                block(RESOLUTION);
             },
             CatnipStates::Timer => {
-                block();
-                let x = timer.load(Ordering::Relaxed);
-                if x > RESOLUTION {
-                    timer.store(x - RESOLUTION, Ordering::Relaxed);
-                } else {
-                    timer.store(0, Ordering::Relaxed);
+                // The +1 is so that we don't continually run a timer of 0 seconds once we get close to the stop time
+                let delay = min((stop_time.load(Ordering::Relaxed) - Instant::now()).as_secs() + 1, RESOLUTION);
+                block(delay);
+                // If we've passed the stop time, disable
+                if Instant::now() > stop_time.load(Ordering::Relaxed) {
                     *state.lock().await = CatnipStates::Disabled;
                 }
             },
